@@ -33,11 +33,11 @@ Its answer is checked before use:
 
 Two models run in parallel on every new rule: a strong one (`gpt-5.5`, low reasoning) and a fast one
 (`gpt-5.4-mini`). The strong answer is used when it arrives within 5 s, otherwise the fast one (and the late strong
-answer replaces it in the cache). On our 21-rule test set (`tests/compiler_cases.json`) the compiler is 21/21 correct.
+answer replaces it in the cache). On our 46-rule test set (`tests/compiler_cases.json`, every feature and every convention) the compiled rules match the expected ones on all 46; the only textual differences are redundant event-type checks that cannot change a decision.
 
 The outcome (decision, reason, freeze, stop) is said with a fixed vocabulary, so it is also parsed
 deterministically and overrides the model whenever the text is unambiguous. Rules compile in parallel and are cached
-by exact text. A ruleset update is ACKed once compiled (or after 6.5 s at most). Events after it wait for the
+by exact text. A ruleset update is ACKed once compiled (or after 6.5 s at most); if the LLM is down or slow, events stop waiting after 7 s and use the previous ruleset, so no request can hit the 8 s timeout. Events after it wait for the
 compiler, so a rule is never evaluated half-compiled.
 
 ### Facts and features

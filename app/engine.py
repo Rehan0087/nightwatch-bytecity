@@ -13,6 +13,7 @@ log = logging.getLogger("engine")
 ACK = {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []}
 SEVERITY = {"APPROVE": 0, "HOLD": 1, "DECLINE": 2}
 COMPILE_WAIT_S = 6.5  # how long SESSION_START / RULES_UPDATE wait for the compiler before ACKing anyway
+COMPILE_DEADLINE_S = 7.0  # after this, events stop waiting and use the previous ruleset (8 s grader timeout)
 SESSION_TTL_S = 3 * 3600
 
 
@@ -30,12 +31,14 @@ class Ruleset:
         self.prev = prev
         self.default = (raw.get("default") if isinstance(raw, dict) else None) or {
             "decision": "APPROVE", "reason": "NONE"}
+        self.created = time.monotonic()
         self.task = asyncio.ensure_future(compiler.compile_ruleset(raw))
         self.task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
 
     async def resolve(self) -> dict:
         try:
-            return await asyncio.shield(self.task)
+            left = max(0.05, self.created + COMPILE_DEADLINE_S - time.monotonic())
+            return await asyncio.wait_for(asyncio.shield(self.task), left)
         except Exception as e:
             log.error("ruleset failed to compile: %r", e)
             if self.prev is not None:

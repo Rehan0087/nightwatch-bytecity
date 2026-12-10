@@ -202,3 +202,79 @@ async def test_freeze(client):
                "amount": 500, "source": "ACME"}
         st, b = await post(c, sal)
         assert b["decision"] == "APPROVE" and b["balance_after"] == 80500
+
+
+async def test_duplicate_while_waiting_and_multi_gap(client):
+    async with client as c:
+        await post(c, start(gap=200))
+        # seqs 2 and 3 lost; 4 arrives twice while waiting -> both get the same answer
+        a, b = await asyncio.gather(post(c, transfer(4, 1000)), _later(post(c, transfer(4, 1000))))
+        assert a == b and a[1]["balance_after"] == 79000
+        assert await post(c, transfer(3, 5)) == (409, {"error": "STALE_SEQ"})
+        assert await post(c, transfer(2, 5)) == (409, {"error": "STALE_SEQ"})
+        # different payload for a processed seq
+        assert await post(c, transfer(4, 999)) == (409, {"error": "PAYLOAD_MISMATCH"})
+
+
+async def test_verdict_edge_cases(client):
+    accts = [{"account_id": "A-1", "customer_id": "C-1", "balance": 10000},
+             {"account_id": "A-2", "customer_id": "C-2", "balance": 0}]
+    async with client as c:
+        await post(c, start(capacity=5, rules=rules(("H", 1, "HOLD-ALL")), accounts=accts))
+        v = {"session_id": "S-T", "seq": 2, "type": "ANALYST_VERDICT", "ts": "2026-12-10T22:05:00+06:00",
+             "received_at": "2026-12-10T22:05:00+06:00", "ref_seq": 9, "verdict": "LEGIT"}
+        assert (await post(c, v))[1] == {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []}
+        st, b = await post(c, transfer(3, 4000, rail="INTERNAL", cp="A-2"))
+        assert b["decision"] == "HOLD" and b["balance_after"] == 6000
+        v2 = dict(v, seq=4, ref_seq=3, ts="2026-12-10T22:30:00+06:00", received_at="2026-12-10T22:30:00+06:00")
+        await post(c, v2)
+        s = registry.sessions["S-T"]
+        assert s.available == {"A-1": 6000, "A-2": 4000}
+        # FRAUD on an already-captured hold: no money effect, payee flagged
+        v3 = dict(v2, seq=5, verdict="FRAUD", ts="2026-12-10T22:31:00+06:00", received_at="2026-12-10T22:31:00+06:00")
+        await post(c, v3)
+        assert s.available == {"A-1": 6000, "A-2": 4000} and "A-2" in s.confirmed_fraud
+
+
+def test_features_and_operators():
+    from app.facts import FactContext, eval_cond, MISSING
+    base = "2026-12-10T22:%02d:00+06:00"
+    from app.validation import parse_ts
+    hist = []
+    def add(ev):
+        hist.append({"ev": ev, "t": parse_ts(ev["ts"]), "seq": len(hist) + 2})
+    add({"type": "LOGIN", "ts": base % 0, "customer": {"id": "C-1"}, "device_id": "D-1", "success": False})
+    add({"type": "LOGIN", "ts": base % 10, "customer": {"id": "C-2"}, "device_id": "D-1", "success": True})
+    add({"type": "TRANSFER", "ts": base % 20, "customer": {"id": "C-1"}, "account_id": "A-1", "amount": 12000,
+         "device_id": "D-1", "counterparty": {"account_id": "X-1", "first_seen": None}, "memo": "Hello"})
+    add({"type": "BENEFICIARY_ADD", "ts": base % 25, "customer": {"id": "C-1"}, "beneficiary": {"account_id": "X-1"}})
+    cur = {"type": "TRANSFER", "ts": base % 50, "customer": {"id": "C-1", "home_geo": "Dhaka", "avg_monthly_out": 0},
+           "account_id": "A-1", "amount": 300, "device_id": "D-1", "geo": "Dhaka",
+           "counterparty": {"account_id": "X-1", "first_seen": "2026-12-01"}}
+    ctx = FactContext(cur, parse_ts(cur["ts"]), hist, 5000, set())
+    assert ctx.get("f.failed_logins_60m") == 1 and ctx.get("f.failed_logins_45m") == 0  # [22:05, 22:50]
+    assert ctx.get("f.dev_people_60m") == 2
+    assert ctx.get("f.dev_big_60m") == 1
+    assert ctx.get("f.mins_since_out") == 30
+    assert ctx.get("f.out_sum_30m_inc") == 12300 and ctx.get("f.out_sum_30m") == 12000
+    assert ctx.get("f.senders_15m") == 1 and ctx.get("f.payers_60m") == 1
+    assert ctx.get("f.last_memo") == "Hello" and ctx.get("f.tr_max_60m") == 12000
+    assert ctx.get("f.out_new_sum_90m") == 12000
+    assert ctx.get("counterparty.mins_since_beneficiary_add") == 25
+    assert ctx.get("counterparty.first_seen_days") == 9 and ctx.get("counterparty.is_new") is False
+    assert ctx.get("txn.amount_pct_of_monthly_avg") == 30000 and ctx.get("txn.geo_is_home") is True
+    assert ctx.get("txn.hour") == 22 and ctx.get("account.balance") == 5000
+    assert ctx.get("f.card_30m") is MISSING and ctx.get("f.mins_since_sim_swap") is MISSING
+    assert ctx.get("f.cash_max_45m") is MISSING and ctx.get("f.cashouts_10m") == 0
+    # operators: strict types, missing facts, not
+    assert not eval_cond({"fact": "counterparty.is_new", "op": "eq", "value": 0}, ctx)
+    assert not eval_cond({"fact": "f.mins_since_sim_swap", "op": "neq", "value": 5}, ctx)
+    assert eval_cond({"not": {"fact": "f.mins_since_sim_swap", "op": "lte", "value": 5}}, ctx)
+    assert eval_cond({"fact": "f.mins_since_sim_swap", "op": "is_missing", "value": None}, ctx)
+    assert eval_cond({"fact": "f.last_memo", "op": "contains_any", "value": ["xx", "hELLo"]}, ctx)
+    assert eval_cond({"fact": "f.last_memo", "op": "contains_any", "value": [""]}, ctx)
+    assert not eval_cond({"fact": "event.amount", "op": "in", "value": []}, ctx)
+    assert eval_cond({"fact": "event.amount", "op": "not_in", "value": ["300"]}, ctx)
+    assert not eval_cond({"fact": "event.amount", "op": "eq", "value": "300"}, ctx)
+    assert eval_cond({"all": []}, ctx) and not eval_cond({"any": []}, ctx)
+    assert not eval_cond({"fact": "risk.score", "op": "is_missing", "value": None}, ctx) is False

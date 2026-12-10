@@ -22,6 +22,8 @@ def norm(c):
     if isinstance(c, dict):
         if "all" in c or "any" in c:
             k = "all" if "all" in c else "any"
+            if len(c[k]) == 1:
+                return norm(c[k][0])
             return {k: sorted((norm(x) for x in c[k]), key=lambda x: json.dumps(x, sort_keys=True))}
         if "not" in c:
             return {"not": norm(c["not"])}

@@ -172,7 +172,7 @@ def _provider():
 def _client() -> httpx.AsyncClient:
     global _http
     if _http is None:
-        _http = httpx.AsyncClient(timeout=httpx.Timeout(float(os.environ.get("NW_LLM_TIMEOUT", "12"))))
+        _http = httpx.AsyncClient(timeout=httpx.Timeout(float(os.environ.get("NW_LLM_TIMEOUT", "6"))))
     return _http
 
 
