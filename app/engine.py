@@ -14,7 +14,7 @@ ACK = {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "action
 SEVERITY = {"APPROVE": 0, "HOLD": 1, "DECLINE": 2}
 COMPILE_WAIT_S = 6.5  # how long SESSION_START / RULES_UPDATE wait for the compiler before ACKing anyway
 COMPILE_DEADLINE_S = 7.0  # after this, events stop waiting and use the previous ruleset (8 s grader timeout)
-SESSION_TTL_S = 3 * 3600
+SESSION_TTL_S = 12 * 3600  # keep finished nights around so late duplicates still get their first answer
 
 
 def canon(ev: dict) -> str:

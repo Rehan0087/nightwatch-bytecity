@@ -58,9 +58,9 @@ python -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt pytest pytest-asyncio
 echo "OPENAI_API_KEY=sk-..." > .env        # or GEMINI_API_KEY / ANTHROPIC_API_KEY
 uvicorn app.main:app --port 8000
-python -m pytest -q                         # engine tests (no LLM calls)
+python -m pytest -q                         # engine + offline compiler tests (no LLM calls)
 python tools/replay.py tests/night0.json http://127.0.0.1:8000 --fresh   # replay Night 0
-python tools/eval_compiler.py               # LLM compiler accuracy on tests/compiler_cases.json
+python tools/eval_compiler.py [compiler_heldout.json]   # live LLM compiler accuracy
 ```
 
 Environment: `OPENAI_API_KEY` | `GEMINI_API_KEY` | `ANTHROPIC_API_KEY` (first one found is used), `NW_MODEL`
@@ -78,4 +78,8 @@ Python 3.12, FastAPI, uvicorn, httpx; LLM: OpenAI chat completions (JSON mode), 
 * **OpenAI GPT-5.6 (terra, sol, luna) and GPT-5.4-mini** (runtime, voting ensemble): translates the desk's English rules into exact rules.
 
 ## Credits
-FastAPI, Starlette, uvicorn, httpx, python-dotenv, pytest, pytest-asyncio — all open source.
+Open source: FastAPI, Starlette, Pydantic, uvicorn, httpx, python-dotenv, pytest, pytest-asyncio, and the
+`python:3.12-slim` Docker image. Hosted APIs: OpenAI chat completions (rule translation at runtime).
+Hosting: Render. The problem statement, rule language and Night 0 file are from the organisers (RUET CSE).
+
+See [WALKTHROUGH.md](WALKTHROUGH.md) for a map from every part of the spec to the code.

@@ -269,31 +269,36 @@ def _extract_json(s: str) -> dict:
 async def _translate(text: str, model: str | None = None) -> dict:
     messages = [{"role": "user", "content": f"Text: {json.dumps(text, ensure_ascii=False)}\nOutput:"}]
     last_problems: list[str] = []
+    last_rule: dict | None = None
     for attempt in range(3):
         try:
             raw = await _call_llm(messages, model)
             rule = _extract_json(raw)
-        except (httpx.HTTPError, json.JSONDecodeError, KeyError, IndexError, CompileError) as e:
-            log.warning("compile attempt %d failed: %r", attempt, e)
+            if not isinstance(rule, dict):
+                raise CompileError("reply is not a JSON object")
+        except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, AttributeError,
+                CompileError) as e:
+            log.warning("compile attempt %d (%s) failed: %r", attempt, model, e)
             if isinstance(e, httpx.HTTPStatusError):
-                log.warning("body: %s", e.response.text[:500])
-            await asyncio.sleep(0.3)
+                log.warning("body: %s", e.response.text[:300])
+            # 2) back off a little more on rate limits / server errors, still well inside the deadline
+            await asyncio.sleep(0.4 * (attempt + 1))
             continue
         problems = validate_rule(rule, text)
         if not problems:
             return rule
-        last_problems = problems
-        log.warning("compile attempt %d problems: %s", attempt, problems)
+        last_problems, last_rule = problems, rule
+        log.warning("compile attempt %d (%s) problems: %s", attempt, model, problems)
         messages = messages + [
             {"role": "assistant", "content": json.dumps(rule, ensure_ascii=False)},
             {"role": "user", "content": "That has problems: " + "; ".join(problems)
              + ". Fix them and output the corrected JSON object only."},
         ]
-    if last_problems and isinstance(rule, dict) and "when" in rule:
-        # Only soft problems remain (e.g. a number we could not match); use the last answer.
+    if last_rule is not None and "when" in last_rule:
+        # Only soft problems remain (e.g. a number we could not match); use the last answer, with less weight.
         try:
-            list(_walk(rule["when"]))
-            return rule
+            list(_walk(last_rule["when"]))
+            return {**last_rule, "_soft_problems": len(last_problems)}
         except CompileError:
             pass
     raise CompileError(f"could not translate: {text[:80]}")
@@ -382,7 +387,9 @@ async def _translate_best(text: str) -> dict:
         for i, t in enumerate(tasks):
             if t.done() and not t.cancelled() and t.exception() is None:
                 try:
-                    out.append((_finalize(t.result(), text), voters[i][1], i))
+                    raw = t.result()
+                    weight = voters[i][1] * (0.3 if raw.get("_soft_problems") else 1.0)
+                    out.append((_finalize(raw, text), weight, i))
                 except Exception:
                     pass
         return out

@@ -37,3 +37,29 @@ def test_canon_and_vote():
     r1, r2, r3 = ({"when": w, **out} for w in (b, a, {"fact": "event.entry_mode", "op": "eq", "value": "ONLINE"}))
     # two voters agree on the meaning (b and a); within it the exact form with more weight wins
     assert compiler._vote([(r3, 1.0, 0), (r1, 1.0, 1), (r2, 1.0, 2), (r1, 0.5, 3)]) == r1
+
+
+async def test_translate_survives_bad_replies(monkeypatch):
+    """None content, non-object JSON and HTTP-ish failures are retried; soft problems lower the vote."""
+    replies = iter([None, "[1, 2]", '{"when": {"fact": "event.amount", "op": "gte", "value": 99}, '
+                                    '"decision": "HOLD", "reason": "NONE", "freeze": false, "stop": false}'])
+
+    async def fake(messages, model=None):
+        return next(replies)
+    monkeypatch.setattr(compiler, "_call_llm", fake)
+    monkeypatch.setattr(compiler.asyncio, "sleep", _nosleep)
+    r = await compiler._translate("the amount is 5 or more, hold it, keep checking the rest")
+    assert r["_soft_problems"] == 1  # survived None and a non-object reply; 99 is not in the text
+
+    replies2 = iter(['{"when": {"fact": "event.amount", "op": "gte", "value": 99}, "decision": "HOLD", '
+                     '"reason": "NONE", "freeze": false, "stop": false}'] * 2 + [None])
+
+    async def fake2(messages, model=None):
+        return next(replies2)
+    monkeypatch.setattr(compiler, "_call_llm", fake2)
+    r = await compiler._translate("the amount is 5 or more, hold it, keep checking the rest")
+    assert r["_soft_problems"] and r["when"]["value"] == 99
+
+
+async def _nosleep(_):
+    return None
