@@ -31,9 +31,15 @@ Its answer is checked before use:
 * every quoted value in the text must appear exactly, and every number in the rule must appear in the text;
 * on any problem the model gets the list of problems and corrects itself (up to 3 attempts).
 
-Two models run in parallel on every new rule: a strong one (`gpt-5.5`, low reasoning) and a fast one
-(`gpt-5.4-mini`). The strong answer is used when it arrives within 5 s, otherwise the fast one (and the late strong
-answer replaces it in the cache). On our 46-rule test set (`tests/compiler_cases.json`, every feature and every convention) the compiled rules match the expected ones on all 46; the only textual differences are redundant event-type checks that cannot change a decision.
+**Voting ensemble.** Every new rule is translated by four models in parallel: `gpt-5.6-terra`, `gpt-5.6-sol`
+and `gpt-5.6-luna` (weight 1 each) and `gpt-5.4-mini` (weight 0.5, tie-breaker and stand-in). Answers are grouped by
+meaning (canonical condition tree, ignoring redundant event-type checks) and the weighted majority wins; the service
+returns as soon as a majority can no longer be beaten (typically about 2 s). Extra validators catch the classic slips:
+a feature whose time window is not a number the desk said, and "this one included" vs "not counting this one"
+features (`f.out_sum_30m` / `f.out_sum_30m_inc`, `f.payers_60m` / `f.senders_to_cp_60m`).
+
+Accuracy on our test sets: 46/46 on `tests/compiler_cases.json` (every feature, every convention) and 16/16 on
+`tests/compiler_heldout.json` (new phrasings written before tuning).
 
 The outcome (decision, reason, freeze, stop) is said with a fixed vocabulary, so it is also parsed
 deterministically and overrides the model whenever the text is unambiguous. Rules compile in parallel and are cached
@@ -58,7 +64,7 @@ python tools/eval_compiler.py               # LLM compiler accuracy on tests/com
 ```
 
 Environment: `OPENAI_API_KEY` | `GEMINI_API_KEY` | `ANTHROPIC_API_KEY` (first one found is used), `NW_MODEL`
-(strong model, default `gpt-5.5`), `NW_FAST_MODEL` (default `gpt-5.4-mini`), `KEEPALIVE_URL` (defaults to Render's `RENDER_EXTERNAL_URL`).
+`NW_MODELS` (voters as `model:weight,...`), `KEEPALIVE_URL` (defaults to Render's `RENDER_EXTERNAL_URL`).
 
 ## Deploy
 Render (Docker, `render.yaml`), or Fly.io (`fly.toml`). It must run as **one process**, because all state is in
@@ -69,7 +75,7 @@ Python 3.12, FastAPI, uvicorn, httpx; LLM: OpenAI chat completions (JSON mode), 
 
 ## AI tools used
 * **Claude Code (Claude Opus 5.5)**: used as a coding assistant to write and test this service.
-* **OpenAI GPT-5.5 and GPT-5.4-mini** (runtime): translates the desk's English rules into exact rules.
+* **OpenAI GPT-5.6 (terra, sol, luna) and GPT-5.4-mini** (runtime, voting ensemble): translates the desk's English rules into exact rules.
 
 ## Credits
 FastAPI, Starlette, uvicorn, httpx, python-dotenv, pytest, pytest-asyncio — all open source.

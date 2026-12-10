@@ -34,7 +34,7 @@ def norm(c):
 
 async def main():
     compiler._cache.clear()
-    cases = json.loads((ROOT / "tests" / "compiler_cases.json").read_text())
+    cases = json.loads((ROOT / "tests" / (sys.argv[1] if len(sys.argv) > 1 else "compiler_cases.json")).read_text())
     t0 = time.monotonic()
 
     async def one(i, case):
@@ -55,7 +55,7 @@ async def main():
         if exp is None:
             print(f"[{i}] (no expectation) {dt:.1f}s -> {json.dumps(got)}")
             continue
-        same = norm(got["when"]) == norm(exp["when"]) and all(
+        same = compiler.canon_when(got["when"], True) == compiler.canon_when(exp["when"], True) and all(
             got[k] == exp[k] for k in ("decision", "reason", "freeze", "stop"))
         good += same
         print(f"[{i}] {'OK ' if same else 'BAD'} {dt:.1f}s")

@@ -154,7 +154,37 @@ def validate_rule(rule: dict, text: str) -> list[str]:
     for v in values:
         if isinstance(v, int) and not isinstance(v, bool) and v not in text_nums:
             problems.append(f"number {v} does not appear in the text")
+    # A feature's window must be a number the desk actually said.
+    for leaf in leaves:
+        m = _WINDOW.search(leaf["fact"]) if leaf["fact"].startswith("f.") else None
+        if m and int(m.group(1)) not in text_nums:
+            problems.append(f"{leaf['fact']} uses a {m.group(1)}-minute window but the text never says "
+                            f"{m.group(1)}; pick the feature whose window is the one in the text, or undefined.<name> "
+                            "if the table has no feature for that window")
+    # "this one included" vs "not counting this one" for features that exist in both forms.
+    plain = _QUOTED.sub(" ", text).lower()
+    incl = bool(_INCL.search(plain))
+    excl = bool(_EXCL.search(plain))
+    for leaf in leaves:
+        f = leaf["fact"]
+        if f in _INCLUSIVE_OF and excl and not incl:
+            problems.append(f"{f} counts the current event, but the text says the current one is not counted: "
+                            f"use {_INCLUSIVE_OF[f]}")
+        if f in _EXCLUSIVE_OF and incl and not excl:
+            problems.append(f"{f} does not count the current event, but the text says this one is included: "
+                            f"use {_EXCLUSIVE_OF[f]}")
     return problems
+
+
+_WINDOW = re.compile(r"_(\d+)m(?:_inc)?$")
+_INCL = re.compile(r"this (one|event|payment|transfer|cash-out)( is| being)? (included|counted)|"
+                   r"including this (one|event|payment|transfer)|with this (one|event|payment|transfer) "
+                   r"(counted|included)|this (one|event|payment|transfer) (also )?counts|counts? this one")
+_EXCL = re.compile(r"not counting this|without counting this|excluding this|this (one|event|payment|transfer) "
+                   r"(is )?(not counted|excluded)|does not count this|doesn't count this")
+# exclusive feature -> its inclusive twin (same events, key and window), and back
+_EXCLUSIVE_OF = {"f.out_sum_30m": "f.out_sum_30m_inc", "f.payers_60m": "f.senders_to_cp_60m"}
+_INCLUSIVE_OF = {v: k for k, v in _EXCLUSIVE_OF.items()}
 
 
 # ------------------------------------------------------------ providers
@@ -199,7 +229,7 @@ async def _call_llm(messages: list[dict], model: str | None = None) -> str:
         parts = data["candidates"][0]["content"]["parts"]
         return "".join(p.get("text", "") for p in parts if not p.get("thought"))
     if prov == "openai":
-        model = model or os.environ.get("NW_MODEL", "gpt-5.5")
+        model = model or os.environ.get("NW_MODEL", "gpt-5.6-terra")
         body = {"model": model, "response_format": {"type": "json_object"},
                 "messages": [{"role": "system", "content": SYSTEM_PROMPT}] + messages}
         reasoning = os.environ.get("NW_REASONING", "low") if model.startswith(("gpt-5", "o")) else None
@@ -272,33 +302,133 @@ async def _translate(text: str, model: str | None = None) -> dict:
 STRONG_WAIT_S = float(os.environ.get("NW_STRONG_WAIT", "5.0"))
 
 
-async def _translate_best(text: str) -> dict:
-    """Run the strong and the fast model in parallel. Prefer the strong model's answer; if it is not
-    back within STRONG_WAIT_S (or fails), use the fast one. A late strong answer still updates the cache."""
-    fast_model = os.environ.get("NW_FAST_MODEL", "gpt-5.4-mini" if _provider() == "openai" else "")
-    if not fast_model:
-        return await _translate(text)
-    strong = asyncio.ensure_future(_translate(text))
-    fast = asyncio.ensure_future(_translate(text, fast_model))
-    try:
-        return await asyncio.wait_for(asyncio.shield(strong), STRONG_WAIT_S)
-    except Exception as e:
-        log.warning("strong model not used for this rule (%r); falling back to %s", e, fast_model)
-    try:
-        rule = await fast
-    except Exception:
-        return await strong  # last resort: wait for the strong one to finish
+DEFAULT_VOTERS = {
+    # model:weight. Three strong models vote; the small one only breaks ties or stands in if the others fail.
+    "openai": "gpt-5.6-terra:1.0,gpt-5.6-sol:1.0,gpt-5.6-luna:1.0,gpt-5.4-mini:0.5",
+}
 
-    def _late(t: asyncio.Task):
-        if t.cancelled() or t.exception() is not None:
-            return
-        try:
-            _cache[_key(text)] = _finalize(t.result(), text)
-            _save_cache()
-        except Exception:
-            pass
-    strong.add_done_callback(_late)
-    return rule
+
+def _voters() -> list[tuple[str | None, float]]:
+    spec = os.environ.get("NW_MODELS") or DEFAULT_VOTERS.get(_provider() or "", "")
+    out = []
+    for part in spec.split(","):
+        name, _, w = part.strip().partition(":")
+        if name:
+            out.append((name, float(w or 1)))
+    return out or [(None, 1.0)]
+
+
+def _is_type_leaf(c) -> bool:
+    return isinstance(c, dict) and c.get("fact") == "event.type" and c.get("op") in ("eq", "in")
+
+
+def canon_when(c, drop_type: bool = False):
+    """Canonical form of a condition: children sorted, single-child groups collapsed, any(eq x, eq y) on one
+    fact written as in [x, y]. With drop_type, event.type leaves inside an all-group are ignored."""
+    if not isinstance(c, dict):
+        return c
+    for k in ("all", "any"):
+        if k in c:
+            kids = [canon_when(x, drop_type) for x in c[k]]
+            if drop_type and k == "all":
+                kids = [x for x in kids if not _is_type_leaf(x)] or kids[:0]
+            if k == "any" and kids and all(isinstance(x, dict) and x.get("op") == "eq" and "fact" in x
+                                          for x in kids) and len({x["fact"] for x in kids}) == 1:
+                return {"fact": kids[0]["fact"], "op": "in",
+                        "value": sorted((x["value"] for x in kids), key=lambda v: json.dumps(v))}
+            if len(kids) == 1:
+                return kids[0]
+            return {k: sorted(kids, key=lambda x: json.dumps(x, sort_keys=True))}
+    if "not" in c:
+        return {"not": canon_when(c["not"], drop_type)}
+    leaf = {"fact": c.get("fact"), "op": c.get("op"), "value": None if c.get("op") == "is_missing" else c.get("value")}
+    return leaf
+
+
+def _sig(rule: dict, drop_type: bool) -> str:
+    return json.dumps({"when": canon_when(rule["when"], drop_type),
+                       **{k: rule[k] for k in ("decision", "reason", "freeze", "stop")}}, sort_keys=True)
+
+
+def _vote(results: list[tuple[dict, float, int]]) -> dict:
+    """results: (finalized rule, weight, voter index). Majority by weight on the meaning of the rule
+    (ignoring redundant event-type checks); inside the winning group, the most-voted exact form."""
+    groups: dict[str, list] = {}
+    for r in results:
+        groups.setdefault(_sig(r[0], True), []).append(r)
+    best = max(groups.values(), key=lambda g: (sum(x[1] for x in g), -min(x[2] for x in g)))
+    exact: dict[str, list] = {}
+    for r in best:
+        exact.setdefault(_sig(r[0], False), []).append(r)
+    pick = max(exact.values(), key=lambda g: (sum(x[1] for x in g), -min(x[2] for x in g)))
+    if len(groups) > 1:
+        log.info("voters disagreed (%d meanings); chose weight %.1f of %.1f",
+                 len(groups), sum(x[1] for x in best), sum(x[1] for x in results))
+    return min(pick, key=lambda x: x[2])[0]
+
+
+async def _translate_best(text: str) -> dict:
+    """Translate with every voter model in parallel and take the weighted majority. Returns early once
+    a meaning has an unbeatable majority; waits at most STRONG_WAIT_S for the rest (then, if nothing
+    succeeded yet, for the first success). Late answers re-run the vote and update the cache."""
+    voters = _voters()
+    if len(voters) == 1:
+        return _finalize(await _translate(text, voters[0][0]), text)
+    tasks = [asyncio.ensure_future(_translate(text, m)) for m, _ in voters]
+    total = sum(w for _, w in voters)
+
+    def collect():
+        out = []
+        for i, t in enumerate(tasks):
+            if t.done() and not t.cancelled() and t.exception() is None:
+                try:
+                    out.append((_finalize(t.result(), text), voters[i][1], i))
+                except Exception:
+                    pass
+        return out
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + STRONG_WAIT_S
+    pending = set(tasks)
+    while pending:
+        left = deadline - loop.time()
+        if left <= 0:
+            break
+        _, pending = await asyncio.wait(pending, timeout=left, return_when=asyncio.FIRST_COMPLETED)
+        res = collect()
+        if res:
+            groups: dict[str, float] = {}
+            for r in res:
+                groups[_sig(r[0], True)] = groups.get(_sig(r[0], True), 0) + r[1]
+            if max(groups.values()) > total / 2:
+                break
+    results = collect()
+    if not results:
+        for fut in asyncio.as_completed(list(pending)):
+            try:
+                await fut
+            except Exception:
+                continue
+            results = collect()
+            if results:
+                break
+        if not results:
+            raise CompileError(f"no voter could translate: {text[:80]}")
+    chosen = _vote(results)
+    if any(not t.done() for t in tasks):
+        def _late(_t):
+            if all(t.done() for t in tasks):
+                try:
+                    _cache[_key(text)] = _vote(collect())
+                    _save_cache()
+                except Exception:
+                    pass
+        for t in tasks:
+            if not t.done():
+                t.add_done_callback(_late)
+    for t in tasks:  # silence "exception never retrieved"
+        t.add_done_callback(lambda t: t.cancelled() or t.exception())
+    return chosen
 
 
 def _finalize(rule: dict, text: str) -> dict:

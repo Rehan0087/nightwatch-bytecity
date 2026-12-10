@@ -19,6 +19,7 @@ log = logging.getLogger("nightwatch")
 
 app = FastAPI(title="Night Watch", docs_url=None, redoc_url=None, openapi_url=None)
 registry = Registry()
+_keepalive = {"url": None, "ok": 0, "failed": 0, "last_ok": None}
 
 
 def _json(status: int, body: dict) -> Response:
@@ -31,15 +32,21 @@ async def _keep_alive():
     make the next request wait for a cold start. Ping our own public URL so it never idles."""
     import asyncio
     import httpx
+    import time
     url = os.environ.get("KEEPALIVE_URL") or os.environ.get("RENDER_EXTERNAL_URL")
+    _keepalive["url"] = url
     if not url:
         return
     async with httpx.AsyncClient(timeout=10) as c:
         while True:
             await asyncio.sleep(int(os.environ.get("KEEPALIVE_SECONDS", "240")))
             try:
-                await c.get(url.rstrip("/") + "/health")
+                r = await c.get(url.rstrip("/") + "/health")
+                r.raise_for_status()
+                _keepalive["ok"] += 1
+                _keepalive["last_ok"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
             except Exception as e:  # pragma: no cover
+                _keepalive["failed"] += 1
                 log.warning("keep-alive ping failed: %r", e)
 
 
@@ -56,7 +63,7 @@ async def health():
 
 @app.get("/")
 async def root():
-    return {"service": "night-watch", "status": "ok"}
+    return {"service": "night-watch", "status": "ok", "nights": len(registry.sessions), "keepalive": _keepalive}
 
 
 @app.post("/decide")

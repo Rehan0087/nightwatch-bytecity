@@ -8,7 +8,5 @@ services:
     envVars:
       - key: OPENAI_API_KEY
         sync: false
-      - key: NW_MODEL
-        value: gpt-5.5
-      - key: NW_FAST_MODEL
-        value: gpt-5.4-mini
+      - key: NW_MODELS
+        value: gpt-5.6-terra:1.0,gpt-5.6-sol:1.0,gpt-5.6-luna:1.0,gpt-5.4-mini:0.5
