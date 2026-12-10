@@ -2,8 +2,11 @@ services:
   - type: web
     name: nightwatch
     runtime: docker
-    plan: starter
+    plan: free
     healthCheckPath: /health
+    autoDeploy: false
     envVars:
-      - key: GEMINI_API_KEY
+      - key: OPENAI_API_KEY
         sync: false
+      - key: NW_MODEL
+        value: gpt-4.1-mini

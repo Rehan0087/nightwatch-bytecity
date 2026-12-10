@@ -26,6 +26,29 @@ def _json(status: int, body: dict) -> Response:
                     status_code=status, media_type="application/json")
 
 
+async def _keep_alive():
+    """Render's free plan sleeps after 15 idle minutes, which would drop in-memory nights and
+    make the next request wait for a cold start. Ping our own public URL so it never idles."""
+    import asyncio
+    import httpx
+    url = os.environ.get("KEEPALIVE_URL") or os.environ.get("RENDER_EXTERNAL_URL")
+    if not url:
+        return
+    async with httpx.AsyncClient(timeout=10) as c:
+        while True:
+            await asyncio.sleep(int(os.environ.get("KEEPALIVE_SECONDS", "240")))
+            try:
+                await c.get(url.rstrip("/") + "/health")
+            except Exception as e:  # pragma: no cover
+                log.warning("keep-alive ping failed: %r", e)
+
+
+@app.on_event("startup")
+async def _startup():
+    import asyncio
+    app.state.keepalive = asyncio.ensure_future(_keep_alive())
+
+
 @app.get("/health")
 async def health():
     return {"status": "ok"}

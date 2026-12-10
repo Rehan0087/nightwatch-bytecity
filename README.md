@@ -1,0 +1,71 @@
+# Night Watch — Byte City Bank's real-time rule engine
+
+Byte City AI Hackathon (RUET CSE Fest 2K27), Mission 01 online preliminary.
+
+One HTTP service: `GET /health` and `POST /decide`. The grader streams simulated banking nights. For every event the
+service puts it in order, keeps the night's ledger, turns the risk desk's **spoken English rules** into exact rules
+with an LLM, evaluates them, and returns the one correct decision.
+
+## How it works
+
+```
+POST /decide
+  │  validate (400 MALFORMED_JSON / MISSING_FIELD / INVALID_FIELD / UNKNOWN_TYPE / UNKNOWN_SESSION / UNKNOWN_ACCOUNT)
+  ▼
+Session (one per session_id, fully isolated, in memory)
+  │  idempotency: same seq + same payload → the stored first answer; different payload → 409 PAYLOAD_MISMATCH
+  │  ordering: events wait in a buffer until every earlier seq is processed; a missing seq is given up after
+  │            gap_timeout_ms and a late copy gets 409 STALE_SEQ
+  │  one asyncio lock per night → a rush of 30 concurrent withdrawals can never overspend
+  ▼
+Pipeline (PS §10.2): money in → frozen → funds → rule engine → hold capacity → freeze → apply & store
+```
+
+### The AI part: compiling spoken rules
+`app/compiler.py` sends each rule text to an LLM with the full rule language, the desk's conventions and the
+keyword table (`app/prompt.py`). The model returns the exact condition tree (`all` / `any` / `not` / leaves).
+Its answer is checked before use:
+
+* every fact must be a keyword of the table, or explicitly `undefined.*` (a rule may mention something the table
+  doesn't define, which then reads as missing);
+* every quoted value in the text must appear exactly, and every number in the rule must appear in the text;
+* on any problem the model gets the list of problems and corrects itself (up to 3 attempts).
+
+The outcome (decision, reason, freeze, stop) is said with a fixed vocabulary, so it is also parsed
+deterministically and overrides the model whenever the text is unambiguous. Rules compile in parallel and are cached
+by exact text. A ruleset update is ACKed once compiled (or after 6.5 s at most). Events after it wait for the
+compiler, so a rule is never evaluated half-compiled.
+
+### Facts and features
+`app/facts.py` implements every built-in fact and all features of the keyword table from one declarative spec
+(event kinds, key, filter, window, current-event inclusion, empty value), with strict JSON typing in the operators
+(`true` never equals `1`, a missing fact makes every leaf false except `is_missing`).
+
+## Run locally
+
+```bash
+python -m venv .venv && . .venv/bin/activate
+pip install -r requirements.txt pytest pytest-asyncio
+echo "OPENAI_API_KEY=sk-..." > .env        # or GEMINI_API_KEY / ANTHROPIC_API_KEY
+uvicorn app.main:app --port 8000
+python -m pytest -q                         # engine tests (no LLM calls)
+python tools/replay.py tests/night0.json http://127.0.0.1:8000 --fresh   # replay Night 0
+python tools/eval_compiler.py               # LLM compiler accuracy on tests/compiler_cases.json
+```
+
+Environment: `OPENAI_API_KEY` | `GEMINI_API_KEY` | `ANTHROPIC_API_KEY` (first one found is used), `NW_MODEL`
+(model name), `KEEPALIVE_URL` (defaults to Render's `RENDER_EXTERNAL_URL`).
+
+## Deploy
+Render (Docker, `render.yaml`), or Fly.io (`fly.toml`). It must run as **one process**, because all state is in
+memory. On Render's free plan the service pings its own `/health` every 4 minutes so it never sleeps.
+
+## Tech stack
+Python 3.12, FastAPI, uvicorn, httpx; LLM: OpenAI chat completions (JSON mode), with Gemini or Claude as drop-in alternatives.
+
+## AI tools used
+* **Claude Code (Claude Opus 5.5)**: used as a coding assistant to write and test this service.
+* **OpenAI GPT model** (runtime): translates the desk's English rules into exact rules.
+
+## Credits
+FastAPI, Starlette, uvicorn, httpx, python-dotenv, pytest, pytest-asyncio — all open source.
