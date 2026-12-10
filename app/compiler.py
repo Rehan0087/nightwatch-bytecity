@@ -96,7 +96,7 @@ def parse_outcome(text: str) -> dict:
 
 # ------------------------------------------------------------ validation
 
-_NUM = re.compile(r"(?<![\w.])-?\d+(?![\w.])")
+_NUM = re.compile(r"(?<![\w.])-?\d+(?!\w)(?!\.\d)")
 
 
 def _walk(cond, depth=0):
@@ -116,9 +116,6 @@ def _walk(cond, depth=0):
             raise CompileError(f"bad leaf {cond}")
         if cond["op"] in ("in", "not_in", "contains_any") and not isinstance(cond.get("value"), list):
             raise CompileError("list op needs array")
-        if cond["op"] in ("gt", "gte", "lt", "lte") and not (
-                isinstance(cond.get("value"), int) and not isinstance(cond.get("value"), bool)):
-            raise CompileError("numeric op needs integer")
         yield cond
 
 
@@ -136,6 +133,10 @@ def validate_rule(rule: dict, text: str) -> list[str]:
     if rule.get("reason") not in REASONS:
         problems.append("bad reason")
     for leaf in leaves:
+        if leaf["op"] in ("gt", "gte", "lt", "lte") and not (
+                isinstance(leaf.get("value"), int) and not isinstance(leaf.get("value"), bool)):
+            problems.append(f"{leaf['op']} needs a whole-number value, got {leaf.get('value')!r}; if the text "
+                            "compares with something the table does not define, use an undefined.<name> fact")
         f = leaf["fact"]
         if f not in KNOWN_FACTS and not f.startswith("undefined."):
             problems.append(f"unknown fact {f!r}: use a keyword of the table or undefined.<name>")
@@ -175,12 +176,12 @@ def _client() -> httpx.AsyncClient:
     return _http
 
 
-async def _call_llm(messages: list[dict]) -> str:
+async def _call_llm(messages: list[dict], model: str | None = None) -> str:
     """messages: [{"role": "user"|"assistant", "content": str}]"""
     prov = _provider()
     if prov == "gemini":
         key = os.environ.get("GEMINI_API_KEY") or os.environ["GOOGLE_API_KEY"]
-        model = os.environ.get("NW_MODEL", "gemini-2.5-flash")
+        model = model or os.environ.get("NW_MODEL", "gemini-2.5-flash")
         body = {
             "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
             "contents": [{"role": "model" if m["role"] == "assistant" else "user",
@@ -198,10 +199,13 @@ async def _call_llm(messages: list[dict]) -> str:
         parts = data["candidates"][0]["content"]["parts"]
         return "".join(p.get("text", "") for p in parts if not p.get("thought"))
     if prov == "openai":
-        model = os.environ.get("NW_MODEL", "gpt-4.1-mini")
+        model = model or os.environ.get("NW_MODEL", "gpt-5.5")
         body = {"model": model, "response_format": {"type": "json_object"},
                 "messages": [{"role": "system", "content": SYSTEM_PROMPT}] + messages}
-        if os.environ.get("NW_TEMPERATURE", "1") == "1":
+        reasoning = os.environ.get("NW_REASONING", "low") if model.startswith(("gpt-5", "o")) else None
+        if reasoning:
+            body["reasoning_effort"] = reasoning
+        else:
             body["temperature"] = 0
         r = await _client().post("https://api.openai.com/v1/chat/completions",
                                  headers={"Authorization": f"Bearer {os.environ['OPENAI_API_KEY']}"},
@@ -212,7 +216,7 @@ async def _call_llm(messages: list[dict]) -> str:
         import anthropic  # optional dependency
         client = anthropic.AsyncAnthropic(max_retries=1)
         resp = await client.messages.create(
-            model=os.environ.get("NW_MODEL", "claude-opus-5-5"),
+            model=model or os.environ.get("NW_MODEL", "claude-opus-5-5"),
             max_tokens=8000,
             system=[{"type": "text", "text": SYSTEM_PROMPT, "cache_control": {"type": "ephemeral"}}],
             messages=messages,
@@ -232,12 +236,12 @@ def _extract_json(s: str) -> dict:
     return json.loads(s[i:j + 1])
 
 
-async def _translate(text: str) -> dict:
+async def _translate(text: str, model: str | None = None) -> dict:
     messages = [{"role": "user", "content": f"Text: {json.dumps(text, ensure_ascii=False)}\nOutput:"}]
     last_problems: list[str] = []
     for attempt in range(3):
         try:
-            raw = await _call_llm(messages)
+            raw = await _call_llm(messages, model)
             rule = _extract_json(raw)
         except (httpx.HTTPError, json.JSONDecodeError, KeyError, IndexError, CompileError) as e:
             log.warning("compile attempt %d failed: %r", attempt, e)
@@ -265,6 +269,38 @@ async def _translate(text: str) -> dict:
     raise CompileError(f"could not translate: {text[:80]}")
 
 
+STRONG_WAIT_S = float(os.environ.get("NW_STRONG_WAIT", "5.0"))
+
+
+async def _translate_best(text: str) -> dict:
+    """Run the strong and the fast model in parallel. Prefer the strong model's answer; if it is not
+    back within STRONG_WAIT_S (or fails), use the fast one. A late strong answer still updates the cache."""
+    fast_model = os.environ.get("NW_FAST_MODEL", "gpt-5.4-mini" if _provider() == "openai" else "")
+    if not fast_model:
+        return await _translate(text)
+    strong = asyncio.ensure_future(_translate(text))
+    fast = asyncio.ensure_future(_translate(text, fast_model))
+    try:
+        return await asyncio.wait_for(asyncio.shield(strong), STRONG_WAIT_S)
+    except Exception as e:
+        log.warning("strong model not used for this rule (%r); falling back to %s", e, fast_model)
+    try:
+        rule = await fast
+    except Exception:
+        return await strong  # last resort: wait for the strong one to finish
+
+    def _late(t: asyncio.Task):
+        if t.cancelled() or t.exception() is not None:
+            return
+        try:
+            _cache[_key(text)] = _finalize(t.result(), text)
+            _save_cache()
+        except Exception:
+            pass
+    strong.add_done_callback(_late)
+    return rule
+
+
 def _finalize(rule: dict, text: str) -> dict:
     out = parse_outcome(text)
     decision = out.get("decision", rule.get("decision"))
@@ -287,7 +323,7 @@ async def compile_text(text: str) -> dict:
     fut = asyncio.get_running_loop().create_future()
     _inflight[k] = fut
     try:
-        rule = _finalize(await _translate(text), text)
+        rule = _finalize(await _translate_best(text), text)
         _cache[k] = rule
         _save_cache()
         fut.set_result(rule)

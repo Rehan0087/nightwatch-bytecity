@@ -9,4 +9,6 @@ services:
       - key: OPENAI_API_KEY
         sync: false
       - key: NW_MODEL
-        value: gpt-4.1-mini
+        value: gpt-5.5
+      - key: NW_FAST_MODEL
+        value: gpt-5.4-mini

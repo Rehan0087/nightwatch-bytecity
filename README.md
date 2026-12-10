@@ -31,6 +31,10 @@ Its answer is checked before use:
 * every quoted value in the text must appear exactly, and every number in the rule must appear in the text;
 * on any problem the model gets the list of problems and corrects itself (up to 3 attempts).
 
+Two models run in parallel on every new rule: a strong one (`gpt-5.5`, low reasoning) and a fast one
+(`gpt-5.4-mini`). The strong answer is used when it arrives within 5 s, otherwise the fast one (and the late strong
+answer replaces it in the cache). On our 21-rule test set (`tests/compiler_cases.json`) the compiler is 21/21 correct.
+
 The outcome (decision, reason, freeze, stop) is said with a fixed vocabulary, so it is also parsed
 deterministically and overrides the model whenever the text is unambiguous. Rules compile in parallel and are cached
 by exact text. A ruleset update is ACKed once compiled (or after 6.5 s at most). Events after it wait for the
@@ -54,7 +58,7 @@ python tools/eval_compiler.py               # LLM compiler accuracy on tests/com
 ```
 
 Environment: `OPENAI_API_KEY` | `GEMINI_API_KEY` | `ANTHROPIC_API_KEY` (first one found is used), `NW_MODEL`
-(model name), `KEEPALIVE_URL` (defaults to Render's `RENDER_EXTERNAL_URL`).
+(strong model, default `gpt-5.5`), `NW_FAST_MODEL` (default `gpt-5.4-mini`), `KEEPALIVE_URL` (defaults to Render's `RENDER_EXTERNAL_URL`).
 
 ## Deploy
 Render (Docker, `render.yaml`), or Fly.io (`fly.toml`). It must run as **one process**, because all state is in
@@ -65,7 +69,7 @@ Python 3.12, FastAPI, uvicorn, httpx; LLM: OpenAI chat completions (JSON mode), 
 
 ## AI tools used
 * **Claude Code (Claude Opus 5.5)**: used as a coding assistant to write and test this service.
-* **OpenAI GPT model** (runtime): translates the desk's English rules into exact rules.
+* **OpenAI GPT-5.5 and GPT-5.4-mini** (runtime): translates the desk's English rules into exact rules.
 
 ## Credits
 FastAPI, Starlette, uvicorn, httpx, python-dotenv, pytest, pytest-asyncio — all open source.
